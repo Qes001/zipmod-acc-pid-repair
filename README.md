@@ -9,6 +9,11 @@ Windows 版可从 [GitHub Releases](https://github.com/Qes001/zipmod-acc-pid-rep
 - `KK修复饰品头发落地.exe`：中文界面，副本后缀为 `_修复版_Fixed`。
 - `KK Accessory Hair Fixer.exe`：English UI，副本后缀为 `_Fixed`。
 
+GitHub 上传附件时会把非 ASCII 文件名改写成 `default.exe`，所以 Releases 里的附件改用英文名，下载后可以自行改名（内容与上面两个 exe 一一对应）：
+
+- `KK-fix-accessory-hair_zh-CN.exe` = `KK修复饰品头发落地.exe`
+- `KK-fix-accessory-hair_en.exe` = `KK Accessory Hair Fixer.exe`
+
 English users: both executables work the same way. `KK Accessory Hair Fixer.exe` prints everything in English and writes `your-mod_Fixed.zipmod` when it does not overwrite the original file.
 
 ## 使用
