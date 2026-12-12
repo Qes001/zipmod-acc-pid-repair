@@ -1,4 +1,4 @@
-# KK修复饰品头发落地 1.4
+# KK修复饰品头发落地 1.5
 
 一个免费的 Windows 小工具，用于修复 Koikatsu `.zipmod` 中能明确匹配的空 Renderer 引用，并清理根骨骼引用明确为空的 DynamicBone。
 
@@ -25,6 +25,12 @@ English users: both executables work the same way. `KK Accessory Hair Fixer.exe`
 5. 完整重启 KK/Studio 后确认饰品是否正确挂接。
 
 默认不覆盖原包：工具只在输入文件旁保存修复结果，选择覆盖时才会替换原文件。修复包保留原 MOD GUID，因此不能与原包同时启用。
+
+## 处理速度
+
+- 每个 Bundle 只解析两次：Renderer 补齐与空根 DynamicBone 清理在同一次加载里完成，写回后只回读一次做校验（1.4 及更早需要三到四次解析、两次写回）。
+- 不再对整个 zipmod 做 `testzip()` 全量校验：只按需解压 `.unity3d` 条目，其余条目在确定要写回时流式读取，因此“扫完发现没问题”的包不会被整体解压两遍。
+- 批量处理默认多进程并行（默认取 CPU 核数，最多 8 个进程）。可用 `KK修复饰品头发落地.exe --jobs 4 <目录>` 指定进程数，`--serial` 强制单进程（排查问题时用）。英文版参数相同。
 
 ## 修复范围
 

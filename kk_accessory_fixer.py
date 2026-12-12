@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import sys
 import tempfile
@@ -19,7 +20,7 @@ except BaseException as _import_error:  # 依赖缺失时也要能进入菜单�
 
 
 APP_NAME = "KK修复饰品头发落地"
-APP_VERSION = "1.4"
+APP_VERSION = "1.5"
 ACCESSORY_SCRIPT = "ChaAccessoryComponent"
 RENDERER_TYPES = {"MeshRenderer", "SkinnedMeshRenderer"}
 FIXED_SUFFIX = "_修复版_Fixed"
@@ -146,11 +147,41 @@ def pointer_id(pointer: dict[str, Any] | None) -> int:
     return int(pointer.get("m_PathID", 0))
 
 
-def analyze_bundle(bundle_bytes: bytes, bundle_name: str) -> tuple[bytes | None, list[Repair], list[str]]:
+def analyze_bundle(
+    bundle_bytes: bytes, bundle_name: str
+) -> tuple[bytes | None, list[Repair], list[DynamicBoneCleanup], list[str]]:
+    """一次加载内完成 Renderer 补齐与空根 DynamicBone 清理，避免重复解析同一个 Bundle。
+
+    返回 (合并后的字节或 None, Renderer 修复项, 骨骼清理项, 诊断)。
+    """
     require_unitypy()
     environment = UnityPy.load(bundle_bytes)
+    if not environment.assets:
+        raise ValueError(t("no_serialized_file"))
     if len(environment.assets) != 1:
-        return None, [], [t("bundle_not_unique")]
+        return None, [], [], [t("bundle_not_unique")]
+
+    repairs, issues, pending_edits = _inspect_renderers(environment, bundle_name)
+    cleanups, expected_hosts = _inspect_dynamic_bones(environment, bundle_name)
+    if not repairs and not cleanups:
+        return None, [], [], issues
+    if issues:
+        # Renderer 归属无法判定时整包不写入这些改动，只保留骨骼清理
+        repairs = []
+    else:
+        for component, tree in pending_edits:
+            component.save_typetree(tree)
+    saved = environment.file.save(packer="original")
+    if repairs:
+        _verify_renderers(saved, repairs)
+    _verify_dynamic_bones(saved, cleanups, expected_hosts)
+    return saved, repairs, cleanups, issues
+
+
+def _inspect_renderers(
+    environment: Any, bundle_name: str
+) -> tuple[list[Repair], list[str], list[tuple[Any, dict[str, Any]]]]:
+    """扫描 ChaAccessoryComponent，返回待写入的修复项（由调用方决定是否落盘）。"""
     objects = {int(obj.path_id): obj for obj in environment.objects}
     trees: dict[int, dict[str, Any]] = {}
     for path_id, obj in objects.items():
@@ -213,11 +244,12 @@ def analyze_bundle(bundle_bytes: bytes, bundle_name: str) -> tuple[bytes | None,
         )
 
     if not accessories:
-        return None, [], []
+        return [], [], []
 
     accessory_by_game_object = {item.game_object_id: item.path_id for item in accessories}
     repairs: list[Repair] = []
     issues: list[str] = []
+    pending_edits: list[tuple[Any, dict[str, Any]]] = []
 
     for accessory in accessories:
         original_refs = accessory.tree.get("rendNormal", [])
@@ -273,7 +305,7 @@ def analyze_bundle(bundle_bytes: bytes, bundle_name: str) -> tuple[bytes | None,
         accessory.tree["rendNormal"] = [
             {"m_FileID": 0, "m_PathID": renderer_id} for renderer_id in completed_ids
         ]
-        objects[accessory.path_id].save_typetree(accessory.tree)
+        pending_edits.append((objects[accessory.path_id], accessory.tree))
         repairs.append(
             Repair(
                 bundle_name=bundle_name,
@@ -283,19 +315,17 @@ def analyze_bundle(bundle_bytes: bytes, bundle_name: str) -> tuple[bytes | None,
             )
         )
 
-    if issues:
-        return None, repairs, issues
-    if not repairs:
-        return None, [], []
-    saved = environment.file.save(packer="original")
-    verified = UnityPy.load(saved)
+    return repairs, issues, pending_edits
+
+
+def _verify_renderers(saved_bytes: bytes, repairs: list[Repair]) -> None:
+    verified = UnityPy.load(saved_bytes)
     lookup = {obj.path_id: obj for obj in verified.objects}
     for repair in repairs:
         refs = lookup[repair.component_path_id].read_typetree()["rendNormal"]
         if ([pointer_id(ref) for ref in refs] != repair.renderer_path_ids
                 or any(lookup[pointer_id(ref)].type.name not in RENDERER_TYPES for ref in refs)):
             raise ValueError(t("renderer_verify_failed"))
-    return saved, repairs, []
 
 
 def unique_output_path(input_path: Path, suffix: str) -> Path:
@@ -311,20 +341,17 @@ def is_fixed_output(path: Path) -> bool:
     return FIXED_SUFFIX in path.stem
 
 
-def clean_empty_dynamic_bones(bundle_bytes: bytes, bundle_name: str) -> tuple[bytes, list[DynamicBoneCleanup]]:
-    require_unitypy()
-    environment = UnityPy.load(bundle_bytes)
-    if not environment.assets:
-        raise ValueError(t("no_serialized_file"))
-    if len(environment.assets) > 1:
-        return bundle_bytes, []
+def _inspect_dynamic_bones(
+    environment: Any, bundle_name: str
+) -> tuple[list[DynamicBoneCleanup], dict[int, list[Any]]]:
+    """摘除并禁用空根 DynamicBone，返回清理项与宿主组件的期望状态。"""
     objects = {obj.path_id: obj for obj in environment.objects}
     script_ids = {
         path_id for path_id, obj in objects.items()
         if obj.type.name == "MonoScript" and obj.read_typetree().get("m_ClassName") == "DynamicBone"
     }
     if not script_ids:
-        return bundle_bytes, []
+        return [], {}
 
     hosts = {}
     for path_id, obj in objects.items():
@@ -336,7 +363,7 @@ def clean_empty_dynamic_bones(bundle_bytes: bytes, bundle_name: str) -> tuple[by
             component_hosts.setdefault(pointer_id(entry["component"]), []).append(host_id)
 
     cleanups = []
-    changed_hosts = set()
+    changed_hosts: list[int] = []
     for path_id, obj in objects.items():
         if obj.type.name != "MonoBehaviour":
             continue
@@ -351,23 +378,48 @@ def clean_empty_dynamic_bones(bundle_bytes: bytes, bundle_name: str) -> tuple[by
             continue
         host = hosts[host_id]
         host["m_Component"] = [entry for entry in host["m_Component"] if pointer_id(entry["component"]) != path_id]
-        changed_hosts.add(host_id)
+        if host_id not in changed_hosts:
+            changed_hosts.append(host_id)
         tree["m_Enabled"] = 0
         obj.save_typetree(tree)
         cleanups.append(DynamicBoneCleanup(bundle_name, path_id, host_id))
 
     if not cleanups:
-        return bundle_bytes, []
+        return [], {}
+    expected_hosts: dict[int, list[Any]] = {}
     for host_id in changed_hosts:
         objects[host_id].save_typetree(hosts[host_id])
-    saved = environment.file.save(packer="original")
-    verified = {obj.path_id: obj for obj in UnityPy.load(saved).objects}
-    for host_id in changed_hosts:
-        if verified[host_id].read_typetree()["m_Component"] != hosts[host_id]["m_Component"]:
+        expected_hosts[host_id] = hosts[host_id]["m_Component"]
+    return cleanups, expected_hosts
+
+
+def _verify_dynamic_bones(
+    saved_bytes: bytes, cleanups: list[DynamicBoneCleanup], expected_hosts: dict[int, list[Any]]
+) -> None:
+    if not cleanups:
+        return
+    verified = {obj.path_id: obj for obj in UnityPy.load(saved_bytes).objects}
+    for host_id, expected in expected_hosts.items():
+        if verified[host_id].read_typetree()["m_Component"] != expected:
             raise ValueError(t("host_verify_failed", path_id=host_id))
     for cleanup in cleanups:
         if verified[cleanup.component_path_id].read_typetree()["m_Enabled"] != 0:
             raise ValueError(t("enabled_verify_failed", path_id=cleanup.component_path_id))
+
+
+def clean_empty_dynamic_bones(bundle_bytes: bytes, bundle_name: str) -> tuple[bytes, list[DynamicBoneCleanup]]:
+    """只做骨骼清理的独立入口，供“整包 Renderer 无法判定”时退化使用。"""
+    require_unitypy()
+    environment = UnityPy.load(bundle_bytes)
+    if not environment.assets:
+        raise ValueError(t("no_serialized_file"))
+    if len(environment.assets) > 1:
+        return bundle_bytes, []
+    cleanups, expected_hosts = _inspect_dynamic_bones(environment, bundle_name)
+    if not cleanups:
+        return bundle_bytes, []
+    saved = environment.file.save(packer="original")
+    _verify_dynamic_bones(saved, cleanups, expected_hosts)
     return saved, cleanups
 
 
@@ -380,28 +432,33 @@ def process_mod(
     if not input_path.is_file():
         raise FileNotFoundError(t("file_not_found", path=input_path))
 
-    output_bytes: dict[str, bytes] = {}
-    renderer_outputs: dict[str, bytes] = {}
+    # 只解压 .unity3d 条目：其余条目（贴图、音频等）等确定要写回时再流式读一次，
+    # 这样“扫一遍发现没问题”的包不会被整个解压两遍。
+    bundle_order: list[str] = []
+    bundle_bytes: dict[str, bytes] = {}
+    combined_bytes: dict[str, bytes] = {}
+    renderer_repaired: set[str] = set()
+    cleanups_by_bundle: dict[str, list[DynamicBoneCleanup]] = {}
     repairs: list[Repair | DynamicBoneCleanup] = []
     issues: list[str] = []
     read_failed = False
     bundle_count = 0
 
     with zipfile.ZipFile(input_path, "r") as source:
-        bad_entry = source.testzip()
-        if bad_entry:
-            raise ValueError(t("zip_integrity", entry=bad_entry))
-        entry_names = [entry.filename for entry in source.infolist()]
+        infos = source.infolist()
+        entry_names = [entry.filename for entry in infos]
         if len(entry_names) != len(set(entry_names)):
             raise ValueError(t("zip_duplicate"))
-        for entry in source.infolist():
-            contents = source.read(entry.filename)
-            output_bytes[entry.filename] = contents
+        for entry in infos:
             if entry.is_dir() or not entry.filename.lower().endswith(".unity3d"):
                 continue
             bundle_count += 1
+            bundle_order.append(entry.filename)
+            # zipfile 读取时会校验 CRC，异常即代表原包损坏
+            contents = source.read(entry.filename)
+            bundle_bytes[entry.filename] = contents
             try:
-                changed, bundle_repairs, bundle_issues = analyze_bundle(contents, entry.filename)
+                changed, bundle_repairs, bundle_cleanups, bundle_issues = analyze_bundle(contents, entry.filename)
             except Exception as exc:
                 issues.append(
                     t("bundle_read_failed", name=entry.filename, error=f"{type(exc).__name__}: {exc}")
@@ -409,26 +466,35 @@ def process_mod(
                 read_failed = True
                 continue
             if changed is not None:
-                renderer_outputs[entry.filename] = changed
+                combined_bytes[entry.filename] = changed
+                if bundle_repairs:
+                    renderer_repaired.add(entry.filename)
+                cleanups_by_bundle[entry.filename] = bundle_cleanups
                 repairs.extend(bundle_repairs)
+                repairs.extend(bundle_cleanups)
             issues.extend(t("bundle_issue", name=entry.filename, issue=issue) for issue in bundle_issues)
 
     if read_failed:
         return None, [], issues, bundle_count
     if issues:
+        # 与旧行为一致：整包出现无法判定的 Renderer 时丢弃全部 Renderer 改动，只保留可独立完成的骨骼清理
         repairs.clear()
+        for entry_name in bundle_order:
+            if entry_name in renderer_repaired:
+                try:
+                    bundle_bytes[entry_name], cleanups = clean_empty_dynamic_bones(bundle_bytes[entry_name], entry_name)
+                except Exception as exc:
+                    issues.append(
+                        t("bundle_clean_failed", name=entry_name, error=f"{type(exc).__name__}: {exc}")
+                    )
+                    return None, [], issues, bundle_count
+                repairs.extend(cleanups)
+            elif entry_name in combined_bytes:
+                bundle_bytes[entry_name] = combined_bytes[entry_name]
+                repairs.extend(cleanups_by_bundle.get(entry_name, []))
     else:
-        output_bytes.update(renderer_outputs)
-    for entry_name, contents in output_bytes.items():
-        if entry_name.lower().endswith(".unity3d"):
-            try:
-                output_bytes[entry_name], cleanups = clean_empty_dynamic_bones(contents, entry_name)
-            except Exception as exc:
-                issues.append(
-                    t("bundle_clean_failed", name=entry_name, error=f"{type(exc).__name__}: {exc}")
-                )
-                return None, [], issues, bundle_count
-            repairs.extend(cleanups)
+        bundle_bytes.update(combined_bytes)
+
     if not repairs:
         return None, [], issues, bundle_count
 
@@ -440,7 +506,10 @@ def process_mod(
     try:
         with zipfile.ZipFile(input_path, "r") as source, zipfile.ZipFile(temporary_path, "w") as target:
             for entry in source.infolist():
-                target.writestr(entry, output_bytes[entry.filename])
+                data = bundle_bytes.get(entry.filename)
+                if data is None:
+                    data = source.read(entry.filename)
+                target.writestr(entry, data)
         with zipfile.ZipFile(temporary_path, "r") as result:
             bad_entry = result.testzip()
             if bad_entry:
@@ -455,6 +524,120 @@ def process_mod(
         temporary_path.unlink(missing_ok=True)
         raise
     return output_path, repairs, issues, bundle_count
+
+
+def analyze_one(path_text: str, overwrite: bool = False) -> dict[str, Any]:
+    """处理单个 mod 并把结果收敛成可跨进程传递的字典（界面层负责排版）。"""
+    input_path = Path(clean_path_text(path_text))
+    payload: dict[str, Any] = {
+        "status": STATUS_FAILED,
+        "input": str(input_path),
+        "output": "",
+        "repairs": 0,
+        "issues": [],
+        "error": "",
+    }
+    try:
+        output_path, repairs, issues, _bundle_count = process_mod(input_path, overwrite)
+    except Exception as exc:
+        payload["error"] = f"{type(exc).__name__}: {exc}"
+        return payload
+
+    payload["repairs"] = len(repairs)
+    payload["issues"] = list(issues)
+    if output_path is not None:
+        payload["output"] = str(output_path)
+        payload["status"] = STATUS_FIXED
+    elif issues:
+        payload["status"] = STATUS_ISSUE
+    else:
+        payload["status"] = STATUS_CLEAN
+    return payload
+
+
+def batch_worker_count(total: int, requested: int = 0) -> int:
+    if total <= 1:
+        return 1
+    if requested > 0:
+        return max(1, min(requested, total))
+    cpu_count = os.cpu_count() or 1
+    return max(1, min(cpu_count, 8, total))
+
+
+def run_batch(
+    paths: list[Path],
+    overwrite: bool = False,
+    jobs: int = 0,
+    on_start: Any = None,
+) -> Any:
+    """按顺序产出每个文件的处理结果；jobs>1 时用多进程并行。"""
+    total = len(paths)
+    workers = batch_worker_count(total, jobs)
+    if workers <= 1:
+        for path in paths:
+            if on_start is not None:
+                on_start(str(path))
+            yield analyze_one(str(path), overwrite)
+        return
+
+    try:
+        from concurrent.futures import ProcessPoolExecutor
+
+        pool = ProcessPoolExecutor(max_workers=workers)
+    except Exception:
+        pool = None
+    if pool is None:
+        for path in paths:
+            if on_start is not None:
+                on_start(str(path))
+            yield analyze_one(str(path), overwrite)
+        return
+
+    try:
+        futures = [pool.submit(analyze_one, str(path), overwrite) for path in paths]
+        for path, future in zip(paths, futures):
+            try:
+                yield future.result()
+            except Exception as exc:
+                yield {
+                    "status": STATUS_FAILED,
+                    "input": str(path),
+                    "output": "",
+                    "repairs": 0,
+                    "issues": [],
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+    finally:
+        pool.shutdown(wait=True)
+
+
+def parse_cli(arguments: list[str]) -> tuple[list[str], int]:
+    """解析 `--serial` / `--jobs N`，其余参数视作待处理的路径。"""
+    paths: list[str] = []
+    jobs = 0
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        lowered = argument.lower()
+        if lowered == "--serial":
+            jobs = 1
+        elif lowered == "--jobs" and index + 1 < len(arguments):
+            index += 1
+            jobs = _positive_int(arguments[index], jobs)
+        elif lowered.startswith("--jobs="):
+            jobs = _positive_int(argument.split("=", 1)[1], jobs)
+        elif not argument.startswith("--") and clean_path_text(argument):
+            paths.append(argument)
+        index += 1
+    return paths, jobs
+
+
+def _positive_int(text: str, fallback: int) -> int:
+    try:
+        value = int(text.strip())
+    except Exception:
+        return fallback
+    return max(1, min(value, 64))
 
 
 def configure_console() -> None:
@@ -604,34 +787,37 @@ def ask_overwrite() -> bool:
     return normalized in {"y", "yes", "是", "覆盖"}
 
 
-def process_one(path_text: str, overwrite: bool = False) -> str:
-    input_path = Path(clean_path_text(path_text))
-    print(f"\n检查：{input_path}")
-    try:
-        output_path, repairs, issues, _bundle_count = process_mod(input_path, overwrite)
-    except Exception as exc:
-        print(f"失败：{type(exc).__name__}: {exc}")
-        return STATUS_FAILED
+def announce(path_text: str) -> None:
+    print(f"\n检查：{path_text}")
 
-    if output_path:
-        print(f"已覆盖原包：{output_path}" if overwrite else f"已生成：{output_path}")
-        print(f"修复条目：{len(repairs)}")
+
+def report_result(result: dict[str, Any], overwrite: bool = False) -> str:
+    status = str(result.get("status", STATUS_FAILED))
+    if status == STATUS_FAILED:
+        print(f"失败：{result.get('error') or '未知错误'}")
+        return STATUS_FAILED
+    if status == STATUS_FIXED:
+        print(f"已覆盖原包：{result['output']}" if overwrite else f"已生成：{result['output']}")
+        print(f"修复条目：{result['repairs']}")
         return STATUS_FIXED
-    if issues:
+    if status == STATUS_ISSUE:
         print("发现无法安全自动修复的条目，没有生成修复包。")
-        for issue in issues:
+        for issue in result["issues"]:
             print(f"  - {issue}")
         return STATUS_ISSUE
     print("没有发现可安全自动修复或清理的条目。")
     return STATUS_CLEAN
 
 
-def process_all(paths: list[Path], overwrite: bool = False) -> dict[str, int]:
+def process_all(paths: list[Path], overwrite: bool = False, jobs: int = 0) -> dict[str, int]:
     summary = {STATUS_FIXED: 0, STATUS_CLEAN: 0, STATUS_ISSUE: 0, STATUS_FAILED: 0}
     total = len(paths)
-    for index, path in enumerate(paths, start=1):
+    serial = batch_worker_count(total, jobs) <= 1
+    for index, result in enumerate(run_batch(paths, overwrite, jobs, announce if serial else None), start=1):
         print(f"[{index}/{total}]")
-        summary[process_one(str(path), overwrite)] += 1
+        if not serial:
+            print(f"\n检查：{result['input']}")
+        summary[report_result(result, overwrite)] += 1
     return summary
 
 
@@ -644,7 +830,7 @@ def print_summary(summary: dict[str, int], overwrite: bool = False) -> None:
     print(f"处理失败：{summary[STATUS_FAILED]}")
 
 
-def handle_directory_scan() -> None:
+def handle_directory_scan(jobs: int = 0) -> None:
     default_dir = program_directory()
     print(f"\n默认扫描目录：{default_dir}")
     text = read_line("按 Enter 直接扫描该目录，或粘贴/拖入其他目录路径：")
@@ -667,10 +853,10 @@ def handle_directory_scan() -> None:
         print("已取消。")
         return
     overwrite = ask_overwrite()
-    print_summary(process_all(found, overwrite), overwrite)
+    print_summary(process_all(found, overwrite, jobs), overwrite)
 
 
-def handle_drag_drop() -> None:
+def handle_drag_drop(jobs: int = 0) -> None:
     print(f"\n请把 1 个或多个 {MOD_SUFFIX} 文件直接拖进本窗口，然后按 Enter。")
     print("（也可以拖入存放 zipmod 的目录，程序会扫描其中的 zipmod）")
     text = read_line("> ")
@@ -688,15 +874,15 @@ def handle_drag_drop() -> None:
         print(f"没有可处理的 {MOD_SUFFIX} 文件。")
         return
     overwrite = ask_overwrite()
-    print_summary(process_all(targets, overwrite), overwrite)
+    print_summary(process_all(targets, overwrite, jobs), overwrite)
 
 
 def main() -> int:
-    dragged = [arg for arg in sys.argv[1:] if clean_path_text(arg)]
+    dragged, jobs = parse_cli(sys.argv[1:])
     if dragged:
         targets = collect_targets(dragged)
         overwrite = ask_overwrite()
-        summary = process_all(targets, overwrite)
+        summary = process_all(targets, overwrite, jobs)
         print_summary(summary, overwrite)
         wait_for_enter("处理结束。按 Enter 关闭窗口。")
         return 0 if summary[STATUS_FAILED] == 0 else 1
@@ -720,9 +906,9 @@ def main() -> int:
         if choice in {"0", "q", "quit", "exit", "退出"}:
             return 0
         if choice in {"1", "１"}:
-            handle_directory_scan()
+            handle_directory_scan(jobs)
         elif choice in {"2", "２"}:
-            handle_drag_drop()
+            handle_drag_drop(jobs)
         else:
             print("无效输入，请输入 1、2 或 0。")
 
@@ -756,6 +942,9 @@ def run() -> int:
 
 
 if __name__ == "__main__":
+    from multiprocessing import freeze_support
+
+    freeze_support()
     try:
         exit_code = run()
     except SystemExit:

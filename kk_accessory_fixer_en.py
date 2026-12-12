@@ -67,34 +67,37 @@ def ask_overwrite() -> bool:
     return normalized in {"y", "yes"}
 
 
-def process_one(path_text: str, overwrite: bool = False) -> str:
-    input_path = Path(core.clean_path_text(path_text))
-    print(f"\nChecking: {input_path}")
-    try:
-        output_path, repairs, issues, _bundle_count = core.process_mod(input_path, overwrite)
-    except Exception as exc:
-        print(f"Failed: {type(exc).__name__}: {exc}")
-        return STATUS_FAILED
+def announce(path_text: str) -> None:
+    print(f"\nChecking: {path_text}")
 
-    if output_path:
-        print(f"Overwritten: {output_path}" if overwrite else f"Created: {output_path}")
-        print(f"Repairs: {len(repairs)}")
+
+def report_result(result: dict, overwrite: bool = False) -> str:
+    status = str(result.get("status", STATUS_FAILED))
+    if status == STATUS_FAILED:
+        print(f"Failed: {result.get('error') or 'unknown error'}")
+        return STATUS_FAILED
+    if status == STATUS_FIXED:
+        print(f"Overwritten: {result['output']}" if overwrite else f"Created: {result['output']}")
+        print(f"Repairs: {result['repairs']}")
         return STATUS_FIXED
-    if issues:
+    if status == STATUS_ISSUE:
         print("Some entries could not be repaired safely; no fixed copy was written.")
-        for issue in issues:
+        for issue in result["issues"]:
             print(f"  - {issue}")
         return STATUS_ISSUE
     print("Nothing needed a safe automatic repair or cleanup.")
     return STATUS_CLEAN
 
 
-def process_all(paths: list[Path], overwrite: bool = False) -> dict[str, int]:
+def process_all(paths: list[Path], overwrite: bool = False, jobs: int = 0) -> dict[str, int]:
     summary = {STATUS_FIXED: 0, STATUS_CLEAN: 0, STATUS_ISSUE: 0, STATUS_FAILED: 0}
     total = len(paths)
-    for index, path in enumerate(paths, start=1):
+    serial = core.batch_worker_count(total, jobs) <= 1
+    for index, result in enumerate(core.run_batch(paths, overwrite, jobs, announce if serial else None), start=1):
         print(f"[{index}/{total}]")
-        summary[process_one(str(path), overwrite)] += 1
+        if not serial:
+            print(f"\nChecking: {result['input']}")
+        summary[report_result(result, overwrite)] += 1
     return summary
 
 
@@ -107,7 +110,7 @@ def print_summary(summary: dict[str, int], overwrite: bool = False) -> None:
     print(f"Failed: {summary[STATUS_FAILED]}")
 
 
-def handle_directory_scan() -> None:
+def handle_directory_scan(jobs: int = 0) -> None:
     default_dir = core.program_directory()
     print(f"\nDefault folder: {default_dir}")
     text = core.read_line("Press Enter to scan it, or paste/drag another folder path: ")
@@ -130,10 +133,10 @@ def handle_directory_scan() -> None:
         print("Cancelled.")
         return
     overwrite = ask_overwrite()
-    print_summary(process_all(found, overwrite), overwrite)
+    print_summary(process_all(found, overwrite, jobs), overwrite)
 
 
-def handle_drag_drop() -> None:
+def handle_drag_drop(jobs: int = 0) -> None:
     print(f"\nDrag one or more {core.MOD_SUFFIX} files into this window, then press Enter.")
     print("(A folder holding zipmods also works; it will be scanned.)")
     text = core.read_line("> ")
@@ -151,15 +154,15 @@ def handle_drag_drop() -> None:
         print(f"No {core.MOD_SUFFIX} files to process.")
         return
     overwrite = ask_overwrite()
-    print_summary(process_all(targets, overwrite), overwrite)
+    print_summary(process_all(targets, overwrite, jobs), overwrite)
 
 
 def main() -> int:
-    dragged = [arg for arg in sys.argv[1:] if core.clean_path_text(arg)]
+    dragged, jobs = core.parse_cli(sys.argv[1:])
     if dragged:
         targets = core.collect_targets(dragged)
         overwrite = ask_overwrite()
-        summary = process_all(targets, overwrite)
+        summary = process_all(targets, overwrite, jobs)
         print_summary(summary, overwrite)
         core.wait_for_enter("Done. Press Enter to close this window.")
         return 0 if summary[STATUS_FAILED] == 0 else 1
@@ -183,9 +186,9 @@ def main() -> int:
         if choice in {"0", "q", "quit", "exit"}:
             return 0
         if choice == "1":
-            handle_directory_scan()
+            handle_directory_scan(jobs)
         elif choice == "2":
-            handle_drag_drop()
+            handle_drag_drop(jobs)
         else:
             print("Invalid input, please enter 1, 2 or 0.")
 
@@ -219,6 +222,9 @@ def run() -> int:
 
 
 if __name__ == "__main__":
+    from multiprocessing import freeze_support
+
+    freeze_support()
     try:
         exit_code = run()
     except SystemExit:
