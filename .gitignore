@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 _build/
 _release/
+build/
 dist/
+*.spec
 *.zip
 *.zipmod
